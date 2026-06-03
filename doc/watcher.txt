@@ -1,0 +1,63 @@
+*watcher.txt*            Review external file changes before reloading
+
+==============================================================================
+watcher.nvim                                                        *watcher*
+
+When a file you have open is changed by an external program (a formatter, an
+AI tool, `git checkout`, another editor, ...), watcher does NOT silently
+reload it. Instead it shows a floating, scrollable, syntax-highlighted diff of
+your buffer vs. the version on disk, and lets you decide:
+
+    accept   take the change   (reload the buffer from disk)
+    reject   discard it        (write your buffer back over the file)
+    cancel   leave things as-is
+
+Detection is event-driven (focus / idle / buffer-enter) plus an optional
+background poll, so the prompt appears on its own even while you sit idle.
+
+==============================================================================
+SETUP                                                         *watcher-setup*
+
+>lua
+    require("watcher").setup()
+<
+or with options (defaults shown):
+>lua
+    require("watcher").setup({
+      enabled = true,
+      poll_interval = 1000,          -- ms; 0 disables the idle poll
+      events = {
+        "FocusGained", "BufEnter",
+        "CursorHold", "CursorHoldI", "TermLeave",
+      },
+      auto_reload_unmodified = false, -- true: reload clean buffers silently
+      border = "rounded",
+      width = 0.85,                  -- fraction of columns (absolute if > 1)
+      height = 0.8,                  -- fraction of lines   (absolute if > 1)
+      keymaps = { accept = "a", reject = "r", cancel = "q" },
+    })
+<
+watcher sets 'autoread' off, because it handles external changes itself.
+
+==============================================================================
+KEYS                                                           *watcher-keys*
+
+Inside the floating diff (Normal mode):
+
+    a            accept: reload the buffer from disk. The buffer stays
+                 editable, so to take the change AND tweak it, accept then
+                 edit and :write as usual.
+    r            reject: write your buffer over the file on disk.
+    q   <Esc>    cancel: leave things as-is. Won't prompt again for this
+                 change until the file changes again on disk.
+
+Scroll the diff with normal motions before choosing.
+
+==============================================================================
+COMMANDS                                                   *watcher-commands*
+
+:WatcherToggle                                              *:WatcherToggle*
+    Toggle external-change detection on/off for the session.
+
+==============================================================================
+vim:tw=78:ts=8:ft=help:norl:
