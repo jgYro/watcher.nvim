@@ -66,10 +66,46 @@ require("watcher").setup({
   width = 0.85,                   -- fraction of columns (absolute if > 1)
   height = 0.8,                   -- fraction of lines   (absolute if > 1)
   keymaps = { accept = "a", reject = "r", cancel = "q" },
+
+  -- Optionally watch the whole cwd (recursively) for changes & new files.
+  watch_cwd = {
+    enabled = false,
+    respect_gitignore = true,
+    ignore = {},                  -- extra paths/globs, e.g. { "node_modules", "*.log" }
+    debounce = 200,               -- ms to coalesce bursts of events
+    keymaps = { open = "o", diff = "d", dismiss = "x" },
+  },
 })
 ```
 
 watcher sets `autoread` off, since it handles external changes itself.
+
+## Watching the whole project
+
+With `watch_cwd.enabled = true`, watcher also watches the working directory
+**recursively** for external changes and **newly created files**. Files that
+are already open use the buffer prompt above; files that aren't open get a
+small prompt:
+
+```
+  ╭ new file: internal/db.go ╮
+  │  o   open in a buffer    │
+  │  d   view diff           │
+  │  x   dismiss             │
+  ╰──────────────────────────╯
+```
+
+- **`o`** open the file in a buffer (the buffer flow then applies to further edits)
+- **`d`** view its diff (`git diff`, or the file's contents if new/untracked)
+- **`x` / `<Esc>`** dismiss
+
+`.gitignore` is respected (when `respect_gitignore = true` and inside a repo),
+`.git/` is always skipped, and `ignore` adds your own paths/globs (matched
+against full and cwd-relative paths). Bursts are debounced and prompts are
+shown one at a time. The watch follows `:cd`.
+
+> Recursive filesystem watching via libuv works on **macOS and Windows**; on
+> **Linux** only the top-level directory is watched.
 
 ## Commands
 

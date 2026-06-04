@@ -23,8 +23,22 @@ local defaults = {
   border = "rounded",
   width = 0.85, -- fraction of columns (or absolute columns if > 1)
   height = 0.8, -- fraction of lines (or absolute lines if > 1)
-  -- Action keys inside the float.
+  -- Action keys inside the buffer-vs-disk float.
   keymaps = { accept = "a", reject = "r", cancel = "q" },
+
+  -- Optionally watch the whole working directory (recursively) for external
+  -- changes and newly created files, and prompt for any that AREN'T open in a
+  -- buffer (open ones use the buffer flow above).
+  watch_cwd = {
+    enabled = false,
+    respect_gitignore = true,
+    -- Extra paths/globs to ignore (matched against full and cwd-relative
+    -- paths; plain substrings and globs both work), e.g.
+    -- { "node_modules", "*.log", "dist/", ".DS_Store" }.
+    ignore = {},
+    debounce = 200, -- ms to coalesce bursts of filesystem events
+    keymaps = { open = "o", diff = "d", dismiss = "x" },
+  },
 }
 
 M.config = vim.deepcopy(defaults)
@@ -145,6 +159,228 @@ local function on_external_change(buf)
   end)
 end
 
+------------------------------------------------------------------------------
+-- Optional: watch the whole working directory recursively for external
+-- changes and new files, and prompt (open / diff / dismiss) for any that are
+-- NOT open in a buffer (open ones go through the buffer flow above). Respects
+-- .gitignore plus a user ignore list.
+--
+-- NOTE: recursive filesystem watching via libuv works on macOS and Windows;
+-- on Linux only the top-level directory is watched.
+------------------------------------------------------------------------------
+
+local cwd = { handle = nil, timer = nil, pending = {}, queue = {}, busy = false, root = nil, is_git = false }
+
+local function to_rel(path)
+  return vim.fn.fnamemodify(path, ":.")
+end
+
+local function is_open(path)
+  local b = vim.fn.bufnr(path)
+  return b ~= -1 and vim.api.nvim_buf_is_loaded(b)
+end
+
+local function config_ignored(path)
+  local rel = to_rel(path)
+  for _, pat in ipairs(M.config.watch_cwd.ignore) do
+    if path:find(pat, 1, true) or rel:find(pat, 1, true) then
+      return true
+    end
+    local re = vim.fn.glob2regpat(pat)
+    if vim.fn.match(path, re) >= 0 or vim.fn.match(rel, re) >= 0 then
+      return true
+    end
+  end
+  return false
+end
+
+-- Set of cwd-relative paths that git ignores (empty if disabled / not a repo).
+local function git_ignored_set(rel_paths)
+  if not (M.config.watch_cwd.respect_gitignore and cwd.is_git) or #rel_paths == 0 then
+    return {}
+  end
+  local out = vim.fn.systemlist({ "git", "-C", cwd.root, "check-ignore", "--stdin" }, rel_paths)
+  local set = {}
+  for _, p in ipairs(out) do
+    set[p] = true
+  end
+  return set
+end
+
+-- "new file" / "external change" label via git status (best effort).
+local function describe(path)
+  if not cwd.is_git then
+    return "external change"
+  end
+  local st = vim.fn.systemlist({ "git", "-C", cwd.root, "status", "--porcelain", "--", path })[1]
+  if st and (st:match("^%?%?") or st:match("^A")) then
+    return "new file"
+  end
+  return "external change"
+end
+
+local function open_scratch_float(lines, ft, title)
+  local fbuf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_lines(fbuf, 0, -1, false, lines)
+  vim.bo[fbuf].filetype = ft
+  vim.bo[fbuf].modifiable = false
+  vim.bo[fbuf].bufhidden = "wipe"
+  local width = math.min(math.floor(vim.o.columns * 0.85), vim.o.columns - 2)
+  local height = math.max(3, math.min(#lines, math.floor(vim.o.lines * 0.8)))
+  local win = vim.api.nvim_open_win(fbuf, true, {
+    relative = "editor",
+    width = width,
+    height = height,
+    row = math.floor((vim.o.lines - height) / 2 - 1),
+    col = math.floor((vim.o.columns - width) / 2),
+    border = M.config.border,
+    title = title,
+    title_pos = "center",
+  })
+  vim.wo[win].cursorline = true
+  return fbuf, win
+end
+
+-- Show `git diff` for the file, or its content if new/untracked.
+local function show_diff(path)
+  local lines
+  if cwd.is_git then
+    local diff = vim.fn.systemlist({ "git", "-C", cwd.root, "diff", "--", path })
+    if vim.v.shell_error == 0 and #diff > 0 then
+      lines = diff
+    end
+  end
+  if not lines then
+    lines = { "+++ " .. to_rel(path) .. " (new / untracked)", "" }
+    for _, l in ipairs(vim.fn.readfile(path)) do
+      lines[#lines + 1] = "+" .. l
+    end
+  end
+  local fbuf, win = open_scratch_float(lines, "diff", " diff: " .. to_rel(path) .. " ")
+  vim.keymap.set("n", "q", function()
+    if vim.api.nvim_win_is_valid(win) then
+      vim.api.nvim_win_close(win, true)
+    end
+  end, { buffer = fbuf, nowait = true })
+  vim.keymap.set("n", "<Esc>", function()
+    if vim.api.nvim_win_is_valid(win) then
+      vim.api.nvim_win_close(win, true)
+    end
+  end, { buffer = fbuf, nowait = true })
+end
+
+-- Prompt for one unopened path: open / diff / dismiss.
+local function prompt_cwd(path, done)
+  local km = M.config.watch_cwd.keymaps
+  local lines = {
+    "  " .. km.open .. "   open in a buffer",
+    "  " .. km.diff .. "   view diff",
+    "  " .. km.dismiss .. "   dismiss",
+  }
+  local fbuf, win = open_scratch_float(lines, "", " " .. describe(path) .. ": " .. to_rel(path) .. " ")
+  local function close()
+    if vim.api.nvim_win_is_valid(win) then
+      vim.api.nvim_win_close(win, true)
+    end
+  end
+  local kopts = { buffer = fbuf, nowait = true, silent = true }
+  vim.keymap.set("n", km.open, function()
+    close()
+    vim.schedule(function()
+      vim.cmd("edit " .. vim.fn.fnameescape(path))
+      done()
+    end)
+  end, kopts)
+  -- diff opens on top; closing it leaves this prompt so you can still act.
+  vim.keymap.set("n", km.diff, function()
+    show_diff(path)
+  end, kopts)
+  vim.keymap.set("n", km.dismiss, function()
+    close()
+    done()
+  end, kopts)
+  vim.keymap.set("n", "<Esc>", function()
+    close()
+    done()
+  end, kopts)
+end
+
+local function process_queue()
+  if cwd.busy then
+    return
+  end
+  local path = table.remove(cwd.queue, 1)
+  if not path then
+    return
+  end
+  cwd.busy = true
+  vim.schedule(function()
+    prompt_cwd(path, function()
+      cwd.busy = false
+      process_queue()
+    end)
+  end)
+end
+
+local function flush_cwd()
+  local paths = vim.tbl_keys(cwd.pending)
+  cwd.pending = {}
+  local candidates = {}
+  for _, p in ipairs(paths) do
+    local stat = vim.uv.fs_stat(p)
+    if
+      stat
+      and stat.type == "file"
+      and not p:find("/.git/", 1, true) -- never prompt for git internals
+      and not is_open(p)
+      and not config_ignored(p)
+    then
+      candidates[#candidates + 1] = p
+    end
+  end
+  if #candidates == 0 then
+    return
+  end
+  local ignored = git_ignored_set(vim.tbl_map(to_rel, candidates))
+  for _, p in ipairs(candidates) do
+    if not ignored[to_rel(p)] then
+      cwd.queue[#cwd.queue + 1] = p
+    end
+  end
+  process_queue()
+end
+
+local function stop_cwd_watch()
+  if cwd.handle then
+    cwd.handle:stop()
+    cwd.handle:close()
+    cwd.handle = nil
+  end
+  if cwd.timer then
+    cwd.timer:stop()
+    cwd.timer:close()
+    cwd.timer = nil
+  end
+  cwd.pending, cwd.queue, cwd.busy = {}, {}, false
+end
+
+local function start_cwd_watch()
+  stop_cwd_watch()
+  cwd.root = vim.fn.getcwd()
+  cwd.is_git = vim.fn.isdirectory(cwd.root .. "/.git") == 1
+    or (vim.fn.systemlist({ "git", "-C", cwd.root, "rev-parse", "--is-inside-work-tree" })[1] == "true")
+  cwd.timer = vim.uv.new_timer()
+  cwd.handle = vim.uv.new_fs_event()
+  cwd.handle:start(cwd.root, { recursive = true }, function(err, filename)
+    if err or not filename then
+      return
+    end
+    cwd.pending[cwd.root .. "/" .. filename] = true
+    cwd.timer:stop()
+    cwd.timer:start(M.config.watch_cwd.debounce, 0, vim.schedule_wrap(flush_cwd))
+  end)
+end
+
 --- Toggle detection on/off.
 function M.toggle()
   M.config.enabled = not M.config.enabled
@@ -208,6 +444,17 @@ function M.setup(opts)
         end
       end)
     )
+  end
+
+  -- Optional recursive cwd watching for files not open in a buffer.
+  if M.config.watch_cwd.enabled then
+    start_cwd_watch()
+    vim.api.nvim_create_autocmd("DirChanged", {
+      group = group,
+      callback = start_cwd_watch,
+    })
+  else
+    stop_cwd_watch()
   end
 end
 

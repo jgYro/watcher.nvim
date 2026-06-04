@@ -35,9 +35,36 @@ or with options (defaults shown):
       width = 0.85,                  -- fraction of columns (absolute if > 1)
       height = 0.8,                  -- fraction of lines   (absolute if > 1)
       keymaps = { accept = "a", reject = "r", cancel = "q" },
+      watch_cwd = {                  -- watch the whole cwd (see below)
+        enabled = false,
+        respect_gitignore = true,
+        ignore = {},                 -- extra paths/globs
+        debounce = 200,
+        keymaps = { open = "o", diff = "d", dismiss = "x" },
+      },
     })
 <
 watcher sets 'autoread' off, because it handles external changes itself.
+
+==============================================================================
+PROJECT WATCHING                                          *watcher-watch-cwd*
+
+With `watch_cwd.enabled = true`, watcher watches the working directory
+recursively for external changes and newly created files. Files already open
+in a buffer use the buffer prompt (|watcher-keys|); files that are not open
+get a prompt:
+
+    o            open the file in a buffer
+    d            view its diff (git diff, or contents if new/untracked)
+    x   <Esc>    dismiss
+
+`.gitignore` is respected (with `respect_gitignore` inside a repo), `.git/` is
+always skipped, and `ignore` adds your own paths/globs (matched against full
+and cwd-relative paths). Bursts are debounced; prompts appear one at a time.
+The watch follows |:cd|.
+
+Recursive watching works on macOS and Windows; on Linux only the top-level
+directory is watched.
 
 ==============================================================================
 KEYS                                                           *watcher-keys*
